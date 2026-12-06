@@ -1,0 +1,542 @@
+$ErrorActionPreference = "Stop"
+
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    Write-Host "[LOI] May chua cai .NET SDK. Tai ban .NET 8.0 SDK tai: https://dotnet.microsoft.com/download" -ForegroundColor Red
+    return
+}
+
+$projDir = "$env:USERPROFILE\Desktop\GarWeb_Chromium_Source"
+$outDir  = "$env:USERPROFILE\Desktop\GarWeb_Chromium_App"
+
+Write-Host "[1/4] Dang khoi tao du an GarWeb da tab..." -ForegroundColor Cyan
+if (Test-Path $projDir) { Remove-Item $projDir -Recurse -Force }
+New-Item -ItemType Directory -Path $projDir | Out-Null
+Set-Location $projDir
+
+dotnet new winforms -n GarWeb --force | Out-Null
+Set-Location "$projDir\GarWeb"
+if (Test-Path "Form1.cs") { Remove-Item "Form1.cs" -Force }
+if (Test-Path "Form1.Designer.cs") { Remove-Item "Form1.Designer.cs" -Force }
+
+Write-Host "[2/4] Dang them thu vien Microsoft.Web.WebView2..." -ForegroundColor Cyan
+dotnet add package Microsoft.Web.WebView2 | Out-Null
+
+Write-Host "[3/4] Dang ghi ma nguon GarWeb..." -ForegroundColor Cyan
+$code = @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace GarWeb
+{
+    public class BrowserForm : Form
+    {
+        private Panel tabStrip;
+        private FlowLayoutPanel tabFlow;
+        private Button btnNewTab;
+
+        private Panel navBar;
+        private TextBox urlBox;
+        private Button btnBack, btnForward, btnReload, btnHome, btnBookmark, btnGoogle, btnClearData, btnTor, btnAdBlock;
+
+        private FlowLayoutPanel bookmarkBar;
+        private Panel browserContainer;
+
+        private class BrowserTab
+        {
+            public Panel TabButtonPanel;
+            public Label TitleLabel;
+            public Button CloseButton;
+            public WebView2 WebView;
+            public string CurrentUrl = "https://www.google.com";
+            public string Title = "Tab moi";
+        }
+
+        private readonly List<BrowserTab> _tabs = new List<BrowserTab>();
+        private BrowserTab _activeTab;
+
+        private bool _torEnabled = false;
+        private bool _adBlockEnabled = true;
+        private readonly string _userDataPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GarWeb_Data");
+        private readonly string _bookmarkFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GarWeb_Bookmarks.txt");
+
+        private readonly HashSet<string> _blockedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "doubleclick.net", "googlesyndication.com", "adservice.google.com",
+            "pagead2.googlesyndication.com", "googletagmanager.com", "google-analytics.com",
+            "scorecardresearch.com", "criteo.com", "taboola.com", "outbrain.com"
+        };
+
+        public BrowserForm()
+        {
+            this.Text = "GarWeb";
+            this.Size = new Size(1300, 840);
+            this.StartPosition = FormStartPosition.CenterScreen;
+            this.BackColor = Color.FromArgb(222, 225, 230);
+            this.KeyPreview = true;
+
+            BuildChromeUI();
+            BindGlobalEvents();
+            LoadBookmarks();
+            _ = CreateTabAsync("https://www.google.com");
+        }
+
+        private void BuildChromeUI()
+        {
+            tabStrip = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 36,
+                BackColor = Color.FromArgb(222, 225, 230),
+                Padding = new Padding(6, 4, 6, 0)
+            };
+
+            tabFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoScroll = true,
+                BackColor = Color.Transparent
+            };
+
+            btnNewTab = new Button
+            {
+                Text = "+",
+                Width = 30,
+                Height = 28,
+                Dock = DockStyle.Right,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(60, 64, 67),
+                Font = new Font("Segoe UI", 11f, FontStyle.Bold),
+                TabStop = false,
+                FlatAppearance = { BorderSize = 0 }
+            };
+            btnNewTab.Click += async (s, e) => await CreateTabAsync("https://www.google.com");
+
+            tabStrip.Controls.Add(tabFlow);
+            tabStrip.Controls.Add(btnNewTab);
+
+            navBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 42,
+                BackColor = Color.White,
+                Padding = new Padding(8, 6, 8, 6)
+            };
+
+            btnBack = MakeNavBtn("<-", 30);
+            btnForward = MakeNavBtn("->", 30);
+            btnReload = MakeNavBtn("R", 30);
+            btnHome = MakeNavBtn("H", 30);
+
+            btnGoogle = MakeTagBtn("Google", 62, Color.White, Color.FromArgb(26, 115, 232));
+            btnClearData = MakeTagBtn("Xoa dau vet", 84, Color.FromArgb(252, 232, 230), Color.FromArgb(197, 34, 31));
+            btnTor = MakeTagBtn("Tor: Tat", 68, Color.FromArgb(232, 234, 237), Color.FromArgb(60, 64, 67));
+            btnAdBlock = MakeTagBtn("Ads: Bat", 72, Color.FromArgb(210, 227, 252), Color.FromArgb(23, 78, 166));
+
+            Panel addressWrap = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(241, 243, 244),
+                Padding = new Padding(12, 4, 8, 4),
+                Margin = new Padding(6, 0, 6, 0)
+            };
+
+            btnBookmark = new Button
+            {
+                Text = "*",
+                Width = 26,
+                Dock = DockStyle.Right,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(95, 99, 104),
+                Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+                TabStop = false,
+                FlatAppearance = { BorderSize = 0 }
+            };
+
+            urlBox = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Segoe UI", 10f),
+                ForeColor = Color.FromArgb(32, 33, 36),
+                BackColor = Color.FromArgb(241, 243, 244)
+            };
+
+            addressWrap.Controls.Add(urlBox);
+            addressWrap.Controls.Add(btnBookmark);
+
+            navBar.Controls.Add(addressWrap);
+            navBar.Controls.Add(btnHome);
+            navBar.Controls.Add(btnReload);
+            navBar.Controls.Add(btnForward);
+            navBar.Controls.Add(btnBack);
+            navBar.Controls.Add(btnGoogle);
+            navBar.Controls.Add(btnAdBlock);
+            navBar.Controls.Add(btnTor);
+            navBar.Controls.Add(btnClearData);
+
+            bookmarkBar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 28,
+                BackColor = Color.White,
+                Padding = new Padding(10, 2, 10, 2),
+                WrapContents = false,
+                AutoScroll = true
+            };
+
+            browserContainer = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.White
+            };
+
+            this.Controls.Add(browserContainer);
+            this.Controls.Add(bookmarkBar);
+            this.Controls.Add(navBar);
+            this.Controls.Add(tabStrip);
+        }
+
+        private Button MakeNavBtn(string text, int width) => new Button
+        {
+            Text = text, Width = width, Dock = DockStyle.Left, FlatStyle = FlatStyle.Flat,
+            BackColor = Color.White, ForeColor = Color.FromArgb(60, 64, 67),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), TabStop = false,
+            FlatAppearance = { BorderSize = 0 }
+        };
+
+        private Button MakeTagBtn(string text, int width, Color bg, Color fg) => new Button
+        {
+            Text = text, Width = width, Dock = DockStyle.Right, FlatStyle = FlatStyle.Flat,
+            BackColor = bg, ForeColor = fg, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+            TabStop = false, FlatAppearance = { BorderSize = 0 }
+        };
+
+        private void BindGlobalEvents()
+        {
+            btnBack.Click += (s, e) => { if (_activeTab?.WebView?.CanGoBack == true) _activeTab.WebView.GoBack(); };
+            btnForward.Click += (s, e) => { if (_activeTab?.WebView?.CanGoForward == true) _activeTab.WebView.GoForward(); };
+            btnReload.Click += (s, e) => _activeTab?.WebView?.Reload();
+            btnHome.Click += (s, e) => NavigateActive("https://www.google.com");
+            btnGoogle.Click += (s, e) => NavigateActive("https://accounts.google.com");
+
+            urlBox.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    NavigateActive(urlBox.Text);
+                }
+            };
+
+            urlBox.Enter += (s, e) => urlBox.SelectAll();
+
+            btnBookmark.Click += (s, e) =>
+            {
+                if (_activeTab == null || string.IsNullOrWhiteSpace(_activeTab.CurrentUrl)) return;
+                AddBookmark(_activeTab.Title, _activeTab.CurrentUrl);
+            };
+
+            btnClearData.Click += async (s, e) =>
+            {
+                if (_activeTab?.WebView?.CoreWebView2 != null)
+                {
+                    await _activeTab.WebView.CoreWebView2.Profile.ClearBrowsingDataAsync();
+                    MessageBox.Show("Da xoa toan bo cookie, bo nho dem va lich su!", "GarWeb");
+                    NavigateActive("https://www.google.com");
+                }
+            };
+
+            btnAdBlock.Click += (s, e) =>
+            {
+                _adBlockEnabled = !_adBlockEnabled;
+                btnAdBlock.Text = _adBlockEnabled ? "Ads: Bat" : "Ads: Tat";
+                btnAdBlock.BackColor = _adBlockEnabled ? Color.FromArgb(210, 227, 252) : Color.FromArgb(232, 234, 237);
+                btnAdBlock.ForeColor = _adBlockEnabled ? Color.FromArgb(23, 78, 166) : Color.FromArgb(60, 64, 67);
+                _activeTab?.WebView?.Reload();
+            };
+
+            btnTor.Click += async (s, e) =>
+            {
+                _torEnabled = !_torEnabled;
+                btnTor.Text = _torEnabled ? "Tor: Bat" : "Tor: Tat";
+                btnTor.BackColor = _torEnabled ? Color.FromArgb(206, 234, 214) : Color.FromArgb(232, 234, 237);
+                btnTor.ForeColor = _torEnabled ? Color.FromArgb(19, 115, 51) : Color.FromArgb(60, 64, 67);
+
+                string savedUrl = _activeTab?.CurrentUrl ?? "https://www.google.com";
+                foreach (var t in _tabs.ToList())
+                {
+                    tabFlow.Controls.Remove(t.TabButtonPanel);
+                    browserContainer.Controls.Remove(t.WebView);
+                    t.WebView.Dispose();
+                }
+                _tabs.Clear();
+                await CreateTabAsync(savedUrl);
+            };
+
+            this.KeyDown += async (s, e) =>
+            {
+                if (e.Control && e.KeyCode == Keys.T) { e.SuppressKeyPress = true; await CreateTabAsync("https://www.google.com"); }
+                else if (e.Control && e.KeyCode == Keys.W) { e.SuppressKeyPress = true; if (_activeTab != null) CloseTab(_activeTab); }
+                else if (e.Control && e.KeyCode == Keys.L) { e.SuppressKeyPress = true; urlBox.Focus(); urlBox.SelectAll(); }
+                else if (e.KeyCode == Keys.F5) { e.SuppressKeyPress = true; _activeTab?.WebView?.Reload(); }
+            };
+        }
+
+        private async Task CreateTabAsync(string startUrl)
+        {
+            var tab = new BrowserTab { CurrentUrl = startUrl };
+
+            tab.TabButtonPanel = new Panel
+            {
+                Width = 175,
+                Height = 30,
+                Margin = new Padding(0, 0, 4, 0),
+                BackColor = Color.FromArgb(232, 234, 237),
+                Cursor = Cursors.Hand
+            };
+
+            tab.TitleLabel = new Label
+            {
+                Text = "Tab moi",
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(8, 0, 2, 0),
+                Font = new Font("Segoe UI", 8.5f),
+                ForeColor = Color.FromArgb(60, 64, 67)
+            };
+
+            tab.CloseButton = new Button
+            {
+                Text = "x",
+                Width = 22,
+                Dock = DockStyle.Right,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(95, 99, 104),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                TabStop = false,
+                FlatAppearance = { BorderSize = 0 }
+            };
+
+            tab.TitleLabel.Click += (s, e) => SwitchTab(tab);
+            tab.TabButtonPanel.Click += (s, e) => SwitchTab(tab);
+            tab.CloseButton.Click += (s, e) => CloseTab(tab);
+
+            tab.TabButtonPanel.Controls.Add(tab.TitleLabel);
+            tab.TabButtonPanel.Controls.Add(tab.CloseButton);
+            tabFlow.Controls.Add(tab.TabButtonPanel);
+
+            tab.WebView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                Visible = false
+            };
+            browserContainer.Controls.Add(tab.WebView);
+
+            _tabs.Add(tab);
+            SwitchTab(tab);
+
+            await InitWebViewForTabAsync(tab, startUrl);
+        }
+
+        private void SwitchTab(BrowserTab targetTab)
+        {
+            if (!_tabs.Contains(targetTab)) return;
+            _activeTab = targetTab;
+
+            foreach (var t in _tabs)
+            {
+                bool isSelected = (t == targetTab);
+                t.WebView.Visible = isSelected;
+                t.TabButtonPanel.BackColor = isSelected ? Color.White : Color.FromArgb(232, 234, 237);
+                t.TitleLabel.Font = new Font("Segoe UI", 8.5f, isSelected ? FontStyle.Bold : FontStyle.Regular);
+                t.TitleLabel.ForeColor = isSelected ? Color.FromArgb(32, 33, 36) : Color.FromArgb(60, 64, 67);
+            }
+
+            urlBox.Text = targetTab.CurrentUrl;
+            this.Text = string.IsNullOrWhiteSpace(targetTab.Title) ? "GarWeb" : $"{targetTab.Title} - GarWeb";
+        }
+
+        private async void CloseTab(BrowserTab tab)
+        {
+            if (!_tabs.Contains(tab)) return;
+            int idx = _tabs.IndexOf(tab);
+
+            tabFlow.Controls.Remove(tab.TabButtonPanel);
+            browserContainer.Controls.Remove(tab.WebView);
+            tab.WebView.Dispose();
+            _tabs.Remove(tab);
+
+            if (_tabs.Count == 0)
+            {
+                await CreateTabAsync("https://www.google.com");
+                return;
+            }
+
+            if (_activeTab == tab)
+            {
+                int nextIdx = Math.Min(idx, _tabs.Count - 1);
+                SwitchTab(_tabs[nextIdx]);
+            }
+        }
+
+        private async Task InitWebViewForTabAsync(BrowserTab tab, string startUrl)
+        {
+            try
+            {
+                var args = new List<string>
+                {
+                    "--disable-features=msSmartScreenPromotion,Translate,OptimizationHints,msEdgeSync",
+                    "--no-first-run",
+                    "--disable-background-networking",
+                    "--disable-component-update"
+                };
+                if (_torEnabled)
+                {
+                    args.Add("--proxy-server=socks5://127.0.0.1:9050");
+                    args.Add("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"");
+                }
+
+                var envOptions = new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = string.Join(" ", args) };
+                var env = await CoreWebView2Environment.CreateAsync(null, _userDataPath, envOptions);
+                await tab.WebView.EnsureCoreWebView2Async(env);
+
+                var settings = tab.WebView.CoreWebView2.Settings;
+                settings.AreDefaultContextMenusEnabled = true;
+                settings.AreDevToolsEnabled = true;
+                settings.IsStatusBarEnabled = false;
+                settings.IsGeneralAutofillEnabled = true;
+                settings.IsPasswordAutosaveEnabled = true;
+
+                tab.WebView.CoreWebView2.NewWindowRequested += async (s, e) =>
+                {
+                    e.Handled = true;
+                    await CreateTabAsync(e.Uri);
+                };
+
+                tab.WebView.SourceChanged += (s, e) =>
+                {
+                    if (tab.WebView.Source != null)
+                    {
+                        tab.CurrentUrl = tab.WebView.Source.ToString();
+                        if (_activeTab == tab) urlBox.Text = tab.CurrentUrl;
+                    }
+                };
+
+                tab.WebView.NavigationCompleted += (s, e) =>
+                {
+                    string docTitle = tab.WebView.CoreWebView2.DocumentTitle;
+                    tab.Title = string.IsNullOrWhiteSpace(docTitle) ? "Tab moi" : docTitle;
+                    tab.TitleLabel.Text = tab.Title;
+                    if (_activeTab == tab)
+                    {
+                        this.Text = $"{tab.Title} - GarWeb";
+                    }
+                };
+
+                tab.WebView.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                tab.WebView.CoreWebView2.WebResourceRequested += (s, e) =>
+                {
+                    if (!_adBlockEnabled) return;
+                    if (Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out Uri uri))
+                    {
+                        if (_blockedHosts.Any(b => uri.Host.Equals(b, StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith("." + b, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            e.Response = tab.WebView.CoreWebView2.Environment.CreateWebResourceResponse(null, 204, "Blocked", null);
+                        }
+                    }
+                };
+
+                tab.WebView.CoreWebView2.Navigate(startUrl);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Khong the khoi tao WebView2:\n{ex.Message}\n\nHay kiem tra da cai Microsoft Edge WebView2 Runtime chua.", "Loi GarWeb", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void NavigateActive(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || _activeTab?.WebView?.CoreWebView2 == null) return;
+            string input = raw.Trim();
+            if (!input.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !input.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                !input.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                input = (input.Contains(".") && !input.Contains(" "))
+                    ? "https://" + input
+                    : "https://www.google.com/search?q=" + Uri.EscapeDataString(input);
+            }
+            _activeTab.CurrentUrl = input;
+            urlBox.Text = input;
+            _activeTab.WebView.CoreWebView2.Navigate(input);
+        }
+
+        private void LoadBookmarks()
+        {
+            bookmarkBar.Controls.Clear();
+            if (!File.Exists(_bookmarkFile))
+            {
+                File.WriteAllLines(_bookmarkFile, new[] { "Google|https://www.google.com", "YouTube|https://www.youtube.com" });
+            }
+
+            foreach (var line in File.ReadAllLines(_bookmarkFile))
+            {
+                var parts = line.Split('|');
+                if (parts.Length < 2) continue;
+                string title = parts[0];
+                string url = parts[1];
+
+                var bmBtn = new Button
+                {
+                    Text = title.Length > 18 ? title.Substring(0, 18) + "..." : title,
+                    AutoSize = true,
+                    Height = 22,
+                    Margin = new Padding(0, 0, 6, 0),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(248, 249, 250),
+                    ForeColor = Color.FromArgb(60, 64, 67),
+                    Font = new Font("Segoe UI", 8f),
+                    TabStop = false,
+                    FlatAppearance = { BorderSize = 0 }
+                };
+                bmBtn.Click += (s, e) => NavigateActive(url);
+                bookmarkBar.Controls.Add(bmBtn);
+            }
+        }
+
+        private void AddBookmark(string title, string url)
+        {
+            string cleanTitle = (title ?? "Trang web").Replace("|", " ");
+            File.AppendAllLines(_bookmarkFile, new[] { $"{cleanTitle}|{url}" });
+            LoadBookmarks();
+        }
+
+        [STAThread]
+        public static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new BrowserForm());
+        }
+    }
+}
+'@
+Set-Content -Path "Program.cs" -Value $code -Encoding UTF8
+
+Write-Host "[4/4] Dang bien dich ra GarWeb.exe..." -ForegroundColor Cyan
+dotnet publish -c Release --no-self-contained -o $outDir | Out-Null
+
+Write-Host "`nXONG! File chay nam tai: $outDir\GarWeb.exe" -ForegroundColor Green
+Start-Process $outDir
